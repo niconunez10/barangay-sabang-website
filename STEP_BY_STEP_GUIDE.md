@@ -2,6 +2,8 @@
 
 This guide walks through every change you asked for: what it does, which file it lives in, how to test it, and how to adjust it. The finished code is already in this project, so you can follow along and test each step.
 
+The website uses one local Flask application. Its AI chatbot uses `intents.json`, `synonyms.json`, TF-IDF, cosine similarity, Naive Bayes, and fixed templates; it does not require Facebook Messenger, OpenAI, Supabase, or any other external generative AI service.
+
 ---
 
 ## Part 0 – Read this first
