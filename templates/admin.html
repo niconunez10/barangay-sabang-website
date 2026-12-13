@@ -19,6 +19,7 @@
         <a class="dash-link" href="/" target="_blank" rel="noopener">View website</a>
         <span class="dash-who">Signed in as <strong>{{ admin_name }}</strong></span>
         <form method="post" action="{{ url_for('logout') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
           <button class="btn btn-outline-red" type="submit">Log out</button>
         </form>
       </div>
@@ -27,7 +28,7 @@
 
   <main class="dash-main">
     <div class="demo-warning">
-      Portal content is saved on this computer and restored when Flask starts. The default login is admin / admin; change it before sharing this site.
+      Portal content is saved on this computer and restored when Flask starts.
     </div>
 
     <section class="dash-stats" aria-label="Summary">
@@ -44,6 +45,8 @@
       <button role="tab" class="dash-tab" data-tab="guides" aria-selected="false">Guide AI</button>
       <button role="tab" class="dash-tab" data-tab="suggestions" aria-selected="false">Suggestions <span class="tab-badge hidden" id="tabBadge">0</span></button>
       <button role="tab" class="dash-tab" data-tab="reports" aria-selected="false">Problem reports <span class="tab-badge hidden" id="reportBadge">0</span></button>
+      <button role="tab" class="dash-tab" data-tab="accounts" aria-selected="false">Account Management</button>
+      <button role="tab" class="dash-tab" data-tab="logs" aria-selected="false">Activity Logs</button>
     </div>
 
     <!-- Announcements -->
@@ -159,6 +162,48 @@
         <div class="admin-list" id="rList">Loading...</div>
       </div>
     </section>
+
+    <!-- Account Management -->
+    <section class="dash-panel hidden" id="tab-accounts" role="tabpanel">
+      <div class="dash-stats account-stats" aria-label="Administrator account summary">
+        <div class="dash-stat"><span class="dash-stat-label">Total accounts</span><strong id="accountTotal">–</strong></div>
+        <div class="dash-stat"><span class="dash-stat-label">Active accounts</span><strong id="accountActive">–</strong></div>
+        <div class="dash-stat dash-stat-alert"><span class="dash-stat-label">Inactive accounts</span><strong id="accountInactive">–</strong></div>
+      </div>
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <h2>Administrator accounts</h2>
+          <button class="btn btn-primary" type="button" id="addAdministrator">Add administrator</button>
+        </div>
+        <div class="account-table-wrap">
+          <table class="account-table">
+            <thead><tr><th>Full name</th><th>Username</th><th>Status</th><th>Created</th><th>Last login</th><th>Actions</th></tr></thead>
+            <tbody id="accountTableBody"><tr><td colspan="6">Loading...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Activity Logs -->
+    <section class="dash-panel hidden" id="tab-logs" role="tabpanel">
+      <div class="dash-card">
+        <div class="dash-card-head"><h2>Administrator activity logs</h2></div>
+        <div class="log-filters">
+          <input id="logSearch" type="search" placeholder="Search activity">
+          <input id="logDateFrom" type="date" aria-label="Log date from">
+          <input id="logDateTo" type="date" aria-label="Log date to">
+          <select id="logAdminFilter" aria-label="Filter by administrator"><option value="">All administrators</option></select>
+          <button class="btn btn-outline-blue" type="button" id="logSearchButton">Search</button>
+        </div>
+        <div class="account-table-wrap">
+          <table class="account-table">
+            <thead><tr><th>Administrator</th><th>Action</th><th>Record</th><th>Description</th><th>Date and time</th></tr></thead>
+            <tbody id="logTableBody"><tr><td colspan="5">Loading...</td></tr></tbody>
+          </table>
+        </div>
+        <div class="log-pagination" id="logPagination"></div>
+      </div>
+    </section>
   </main>
 
   <div class="modal-backdrop hidden" id="editPostModal" role="dialog" aria-modal="true" aria-labelledby="editPostTitle">
@@ -187,6 +232,53 @@
       <textarea id="editPostDescription" rows="4" maxlength="1200" required></textarea>
       <button class="btn btn-primary" type="submit" id="editPostSave">Save changes</button>
       <button class="act-btn" type="button" id="editPostCancelSecondary">Cancel</button>
+    </form>
+  </div>
+
+  <div class="modal-backdrop hidden" id="accountModal" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <form class="report-window" id="accountForm">
+      <div class="report-head">
+        <div><strong id="accountModalTitle">Add administrator</strong><small id="accountModalHelp">Create an equal-permission administrator account.</small></div>
+        <button class="icon-button" type="button" id="accountModalClose" aria-label="Close account form">×</button>
+      </div>
+      <input id="accountId" type="hidden">
+      <label for="accountFullName">Full name <span class="required">*</span></label>
+      <input id="accountFullName" type="text" maxlength="100" required>
+      <label for="accountUsername">Username <span class="required">*</span></label>
+      <input id="accountUsername" type="text" maxlength="60" minlength="3" required autocomplete="username">
+      <div id="accountPasswordFields">
+        <label for="accountPassword">Temporary password <span class="required">*</span></label>
+        <input id="accountPassword" type="password" minlength="12" autocomplete="new-password">
+        <label for="accountPasswordConfirmation">Confirm temporary password <span class="required">*</span></label>
+        <input id="accountPasswordConfirmation" type="password" minlength="12" autocomplete="new-password">
+      </div>
+      <label for="accountCurrentPassword">Confirm with your current password <span class="required">*</span></label>
+      <input id="accountCurrentPassword" type="password" required autocomplete="current-password">
+      <p class="form-message" id="accountFormStatus" role="status"></p>
+      <button class="btn btn-primary" type="submit" id="accountFormSubmit">Create account</button>
+      <button class="act-btn" type="button" id="accountModalCancel">Cancel</button>
+    </form>
+  </div>
+
+  <div class="modal-backdrop hidden" id="accountConfirmModal" role="dialog" aria-modal="true" aria-labelledby="accountConfirmTitle">
+    <form class="report-window" id="accountConfirmForm">
+      <div class="report-head">
+        <div><strong id="accountConfirmTitle">Confirm account action</strong><small id="accountConfirmHelp"></small></div>
+        <button class="icon-button" type="button" id="accountConfirmClose" aria-label="Close confirmation">×</button>
+      </div>
+      <input id="accountConfirmId" type="hidden">
+      <input id="accountConfirmMode" type="hidden">
+      <div id="accountResetFields" class="hidden">
+        <label for="accountResetPassword">Temporary password <span class="required">*</span></label>
+        <input id="accountResetPassword" type="password" minlength="12" autocomplete="new-password">
+        <label for="accountResetConfirmation">Confirm temporary password <span class="required">*</span></label>
+        <input id="accountResetConfirmation" type="password" minlength="12" autocomplete="new-password">
+      </div>
+      <label for="accountConfirmPassword">Confirm with your current password <span class="required">*</span></label>
+      <input id="accountConfirmPassword" type="password" required autocomplete="current-password">
+      <p class="form-message" id="accountConfirmStatus" role="status"></p>
+      <button class="btn btn-primary" type="submit" id="accountConfirmSubmit">Confirm</button>
+      <button class="act-btn" type="button" id="accountConfirmCancel">Cancel</button>
     </form>
   </div>
 

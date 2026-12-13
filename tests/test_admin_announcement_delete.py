@@ -1,15 +1,39 @@
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import app as site
+from database import LocalDatabase
+from werkzeug.security import generate_password_hash
 
 
 class AdminAnnouncementDeleteTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database = LocalDatabase(Path(self.temp_dir.name) / "barangay.db")
+        self.admin_id = self.database.create_admin(
+            "Test Administrator", "test.admin",
+            generate_password_hash("TestPassword12!"), None,
+        )
+        self.database.change_admin_password(
+            self.admin_id,
+            self.database.get_admin_by_id(self.admin_id)["password_hash"],
+            require_change=False,
+        )
+        self.db_patch = patch.object(site, "LOCAL_DATABASE", self.database)
+        self.db_patch.start()
         self.client = site.app.test_client()
         with self.client.session_transaction() as session:
             session["is_admin"] = True
+            account = self.database.get_admin_by_id(self.admin_id)
+            session["admin_id"] = account["admin_id"]
+            session["session_version"] = account["session_version"]
             session["csrf"] = "test-csrf-token"
+
+    def tearDown(self) -> None:
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
 
     def test_published_announcement_can_be_deleted(self) -> None:
         item = {

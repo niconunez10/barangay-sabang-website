@@ -43,6 +43,8 @@ function setStatus(el, message, kind) {
 $$(".dash-tab").forEach(tab => tab.addEventListener("click", () => {
   $$(".dash-tab").forEach(t => { t.classList.toggle("active", t === tab); t.setAttribute("aria-selected", String(t === tab)); });
   $$(".dash-panel").forEach(p => p.classList.toggle("hidden", p.id !== "tab-" + tab.dataset.tab));
+  if (tab.dataset.tab === "accounts") loadAdministratorAccounts();
+  if (tab.dataset.tab === "logs") loadActivityLogs();
 }));
 
 /* ---------- Summary ---------- */
@@ -469,5 +471,206 @@ async function loadReports() {
   } catch (e) { list.textContent = e.message; }
 }
 $("#refreshReports").addEventListener("click", () => { loadReports(); loadSummary(); });
+
+/* ---------- Administrator account management ---------- */
+let logPage = 1;
+
+function closeAccountModal() {
+  $("#accountModal").classList.add("hidden");
+  $("#accountForm").reset();
+  setStatus($("#accountFormStatus"), "");
+}
+
+function openAccountModal(account = null) {
+  $("#accountForm").reset();
+  $("#accountId").value = account ? account.admin_id : "";
+  $("#accountFullName").value = account?.full_name || "";
+  $("#accountUsername").value = account?.username || "";
+  $("#accountPasswordFields").classList.toggle("hidden", Boolean(account));
+  $("#accountPassword").required = !account;
+  $("#accountPasswordConfirmation").required = !account;
+  $("#accountModalTitle").textContent = account ? "Edit administrator" : "Add administrator";
+  $("#accountModalHelp").textContent = account
+    ? "Update account identity. Password changes use Reset password."
+    : "Create an account with equal administrative permissions.";
+  $("#accountFormSubmit").textContent = account ? "Save changes" : "Create account";
+  setStatus($("#accountFormStatus"), "");
+  $("#accountModal").classList.remove("hidden");
+  $("#accountFullName").focus();
+}
+
+async function loadAdministratorAccounts() {
+  try {
+    const data = await api("/api/admin/accounts");
+    $("#accountTotal").textContent = data.summary.total || 0;
+    $("#accountActive").textContent = data.summary.active || 0;
+    $("#accountInactive").textContent = data.summary.inactive || 0;
+    $("#accountTableBody").innerHTML = data.accounts.map(account => `
+      <tr>
+        <td data-label="Full name">${escapeHTML(account.full_name)}</td>
+        <td data-label="Username">${escapeHTML(account.username)}</td>
+        <td data-label="Status"><span class="status-pill ${account.is_active ? "new" : ""}">${account.is_active ? "Active" : "Inactive"}</span>${account.must_change_password ? '<small class="account-warning">Password change required</small>' : ""}</td>
+        <td data-label="Created">${escapeHTML(account.created_at || "–")}</td>
+        <td data-label="Last login">${escapeHTML(account.last_login || "Never")}</td>
+        <td data-label="Actions">
+          <div class="account-actions">
+            <button class="act-btn" type="button" data-edit-admin="${account.admin_id}">Edit</button>
+            <button class="act-btn" type="button" data-reset-admin="${account.admin_id}">Reset password</button>
+            <button class="${account.is_active ? "delete-btn" : "act-btn"}" type="button" data-status-admin="${account.admin_id}" data-status="${account.is_active ? "0" : "1"}">${account.is_active ? "Deactivate" : "Activate"}</button>
+          </div>
+        </td>
+      </tr>`).join("") || '<tr><td colspan="6">No administrator accounts.</td></tr>';
+
+    $$("#accountTableBody [data-edit-admin]").forEach(button => {
+      button.addEventListener("click", () => {
+        const account = data.accounts.find(item => item.admin_id === Number(button.dataset.editAdmin));
+        if (account) openAccountModal(account);
+      });
+    });
+    $$("#accountTableBody [data-reset-admin]").forEach(button => {
+      button.addEventListener("click", () => openAccountConfirm("reset", Number(button.dataset.resetAdmin)));
+    });
+    $$("#accountTableBody [data-status-admin]").forEach(button => {
+      button.addEventListener("click", () => openAccountConfirm(
+        button.dataset.status === "1" ? "activate" : "deactivate",
+        Number(button.dataset.statusAdmin),
+      ));
+    });
+  } catch (error) {
+    $("#accountTableBody").innerHTML = `<tr><td colspan="6">${escapeHTML(error.message)}</td></tr>`;
+  }
+}
+
+$("#addAdministrator").addEventListener("click", () => openAccountModal());
+$("#accountModalClose").addEventListener("click", closeAccountModal);
+$("#accountModalCancel").addEventListener("click", closeAccountModal);
+$("#accountModal").addEventListener("click", event => { if (event.target === event.currentTarget) closeAccountModal(); });
+
+$("#accountForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const adminId = $("#accountId").value;
+  const editing = Boolean(adminId);
+  const body = {
+    full_name: $("#accountFullName").value.trim(),
+    username: $("#accountUsername").value.trim(),
+    current_password: $("#accountCurrentPassword").value,
+  };
+  if (!editing) {
+    body.password = $("#accountPassword").value;
+    body.confirmation = $("#accountPasswordConfirmation").value;
+  }
+  setStatus($("#accountFormStatus"), "Saving...");
+  $("#accountFormSubmit").disabled = true;
+  try {
+    const result = await api(editing ? `/api/admin/accounts/${adminId}` : "/api/admin/accounts", {
+      method: editing ? "PUT" : "POST",
+      body: JSON.stringify(body),
+    });
+    showToast(result.message);
+    closeAccountModal();
+    loadAdministratorAccounts();
+  } catch (error) {
+    setStatus($("#accountFormStatus"), error.message, "error");
+  } finally {
+    $("#accountFormSubmit").disabled = false;
+  }
+});
+
+function closeAccountConfirm() {
+  $("#accountConfirmModal").classList.add("hidden");
+  $("#accountConfirmForm").reset();
+  setStatus($("#accountConfirmStatus"), "");
+}
+
+function openAccountConfirm(mode, adminId) {
+  $("#accountConfirmForm").reset();
+  $("#accountConfirmId").value = String(adminId);
+  $("#accountConfirmMode").value = mode;
+  $("#accountResetFields").classList.toggle("hidden", mode !== "reset");
+  $("#accountResetPassword").required = mode === "reset";
+  $("#accountResetConfirmation").required = mode === "reset";
+  const titles = {
+    reset: ["Reset administrator password", "The affected administrator will need to change this temporary password."],
+    activate: ["Activate administrator", "The account will be able to log in with a new session."],
+    deactivate: ["Deactivate administrator", "The account's existing sessions will be invalidated."],
+  };
+  $("#accountConfirmTitle").textContent = titles[mode][0];
+  $("#accountConfirmHelp").textContent = titles[mode][1];
+  $("#accountConfirmSubmit").textContent = mode === "reset" ? "Reset password" : mode === "activate" ? "Activate" : "Deactivate";
+  setStatus($("#accountConfirmStatus"), "");
+  $("#accountConfirmModal").classList.remove("hidden");
+  $("#accountConfirmPassword").focus();
+}
+
+$("#accountConfirmClose").addEventListener("click", closeAccountConfirm);
+$("#accountConfirmCancel").addEventListener("click", closeAccountConfirm);
+$("#accountConfirmModal").addEventListener("click", event => { if (event.target === event.currentTarget) closeAccountConfirm(); });
+
+$("#accountConfirmForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const adminId = $("#accountConfirmId").value;
+  const mode = $("#accountConfirmMode").value;
+  const body = { current_password: $("#accountConfirmPassword").value };
+  let url = "";
+  let method = "POST";
+  if (mode === "reset") {
+    url = `/api/admin/accounts/${adminId}/reset-password`;
+    body.password = $("#accountResetPassword").value;
+    body.confirmation = $("#accountResetConfirmation").value;
+  } else {
+    url = `/api/admin/accounts/${adminId}/status`;
+    body.is_active = mode === "activate";
+  }
+  setStatus($("#accountConfirmStatus"), "Saving...");
+  $("#accountConfirmSubmit").disabled = true;
+  try {
+    const result = await api(url, { method, body: JSON.stringify(body) });
+    showToast(result.message);
+    closeAccountConfirm();
+    loadAdministratorAccounts();
+  } catch (error) {
+    setStatus($("#accountConfirmStatus"), error.message, "error");
+  } finally {
+    $("#accountConfirmSubmit").disabled = false;
+  }
+});
+
+async function loadActivityLogs(page = 1) {
+  logPage = page;
+  const params = new URLSearchParams({
+    q: $("#logSearch").value.trim(),
+    from: $("#logDateFrom").value,
+    to: $("#logDateTo").value,
+    page: String(page),
+  });
+  const adminId = $("#logAdminFilter").value;
+  if (adminId) params.set("admin_id", adminId);
+  try {
+    const data = await api(`/api/admin/logs?${params}`);
+    $("#logAdminFilter").innerHTML = '<option value="">All administrators</option>' + data.accounts.map(
+      account => `<option value="${account.admin_id}" ${String(account.admin_id) === adminId ? "selected" : ""}>${escapeHTML(account.full_name)}</option>`
+    ).join("");
+    $("#logTableBody").innerHTML = data.logs.map(log => `
+      <tr>
+        <td data-label="Administrator">${escapeHTML(log.admin_name || log.admin_username || "Unknown")}</td>
+        <td data-label="Action">${escapeHTML(log.action)}</td>
+        <td data-label="Record">${escapeHTML(log.entity_type)}${log.entity_id ? ` #${escapeHTML(log.entity_id)}` : ""}</td>
+        <td data-label="Description">${escapeHTML(log.description)}</td>
+        <td data-label="Date">${escapeHTML(log.created_at)}</td>
+      </tr>`).join("") || '<tr><td colspan="5">No activity matches this filter.</td></tr>';
+    $("#logPagination").innerHTML = data.pages > 1
+      ? `<button class="act-btn" type="button" id="logPrev" ${page <= 1 ? "disabled" : ""}>Previous</button>
+         <span>Page ${data.page} of ${data.pages}</span>
+         <button class="act-btn" type="button" id="logNext" ${page >= data.pages ? "disabled" : ""}>Next</button>`
+      : "";
+    $("#logPrev")?.addEventListener("click", () => loadActivityLogs(page - 1));
+    $("#logNext")?.addEventListener("click", () => loadActivityLogs(page + 1));
+  } catch (error) {
+    $("#logTableBody").innerHTML = `<tr><td colspan="5">${escapeHTML(error.message)}</td></tr>`;
+  }
+}
+
+$("#logSearchButton").addEventListener("click", () => loadActivityLogs(1));
+$("#logSearch").addEventListener("keydown", event => { if (event.key === "Enter") loadActivityLogs(1); });
 
 reloadAll(); loadSuggestions(); loadReports();

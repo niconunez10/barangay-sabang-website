@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import click
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -35,9 +36,6 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=2)
 # Largest single request (one post with several photos/videos). Flask rejects
 # anything bigger with HTTP 413 before it reaches our code.
 app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024
-
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD_HASH = generate_password_hash(os.environ.get("ADMIN_PASSWORD", "admin"))
 
 MAX_ATTEMPTS = 5
 LOCKOUT_SECONDS = 300
@@ -615,11 +613,32 @@ def admin_required(view):
     """Protects a route. Pages redirect to the login form; API calls get 401."""
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if session.get("is_admin"):
-            return view(*args, **kwargs)
-        if request.path.startswith("/api/"):
+        admin_id = session.get("admin_id")
+        session_version = session.get("session_version")
+        if not admin_id:
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "message": "Please log in as an administrator."}), 401
+            return redirect(url_for("login", next=request.path))
+        account = LOCAL_DATABASE.get_admin_by_id(admin_id)
+        if (not account or not account["is_active"]
+                or int(account["session_version"]) != int(session_version or 0)):
+            session.clear()
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "message": "Your session is no longer active. Please log in again."}), 401
+            return redirect(url_for("login", next=request.path))
+        session["admin_name"] = account["full_name"]
+        if (account["must_change_password"]
+                and request.path != "/admin/change-password"
+                and request.path != "/admin/logout"
+                and request.path != "/api/admin/change-password"):
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "message": "A password change is required before continuing."}), 403
+            return redirect(url_for("change_password"))
+        if request.path.startswith("/api/") and not session.get("is_admin"):
+            session.clear()
             return jsonify({"ok": False, "message": "Please log in as admin first."}), 401
-        return redirect(url_for("login", next=request.path))
+        session["is_admin"] = True
+        return view(*args, **kwargs)
     return wrapped
 
 
@@ -632,9 +651,14 @@ def get_csrf_token():
 @app.before_request
 def check_csrf_on_admin_writes():
     """Blocks forged requests from other websites on admin actions."""
-    if (request.path.startswith("/api/admin/")
-            and request.method in ("POST", "PUT", "PATCH", "DELETE")):
-        sent = request.headers.get("X-CSRF-Token", "")
+    if ((request.path.startswith("/api/admin/")
+            and request.method in ("POST", "PUT", "PATCH", "DELETE"))
+            or (request.path == "/admin/logout" and request.method == "POST")):
+        sent = (
+            request.headers.get("X-CSRF-Token", "")
+            if request.path.startswith("/api/")
+            else request.form.get("_csrf", "")
+        )
         expected = session.get("csrf", "")
         if not expected or not secrets.compare_digest(sent, expected):
             return jsonify({"ok": False, "message": "Session expired. Please refresh and log in again."}), 400
@@ -1130,8 +1154,20 @@ def client_ip():
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def login():
-    if session.get("is_admin"):
-        return redirect(url_for("admin_dashboard"))
+    if session.get("admin_id"):
+        account = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+        if (account and account["is_active"]
+                and int(account["session_version"]) == int(session.get("session_version") or 0)):
+            if account["must_change_password"]:
+                return redirect(url_for("change_password"))
+            return redirect(url_for("admin_dashboard"))
+        session.clear()
+
+    if LOCAL_DATABASE.count_admins()["total"] == 0:
+        error = "No administrator account exists yet. Run the local create-admin setup command."
+        if request.method == "POST":
+            return render_template("login.html", error=error), 403
+        return render_template("login.html", error=error), 403
 
     error = None
     ip = client_ip()
@@ -1145,16 +1181,29 @@ def login():
         else:
             username = request.form.get("username", "").strip()
             password = request.form.get("password", "")
-            if (secrets.compare_digest(username, ADMIN_USERNAME)
-                    and check_password_hash(ADMIN_PASSWORD_HASH, password)):
+            account = LOCAL_DATABASE.get_admin_by_username(username)
+            password_valid = (
+                account
+                and account["is_active"]
+                and check_password_hash(account["password_hash"], password)
+            )
+            if password_valid:
                 failed_logins.pop(ip, None)
                 session.clear()
                 session.permanent = True
                 session["is_admin"] = True
-                session["admin_name"] = username
+                session["admin_id"] = account["admin_id"]
+                session["admin_name"] = account["full_name"]
+                session["session_version"] = account["session_version"]
                 get_csrf_token()
+                LOCAL_DATABASE.record_admin_login(account["admin_id"])
+                LOCAL_DATABASE.add_audit_log(
+                    account["admin_id"], "administrator.login", "administrator",
+                    str(account["admin_id"]), "Administrator logged in successfully.",
+                )
+                if account["must_change_password"]:
+                    return redirect(url_for("change_password"))
                 nxt = request.args.get("next", "")
-                # only allow redirects to our own admin pages
                 if nxt.startswith("/admin") and not nxt.startswith("//"):
                     return redirect(nxt)
                 return redirect(url_for("admin_dashboard"))
@@ -1172,22 +1221,383 @@ def login():
     return render_template("login.html", error=error), (401 if error else 200)
 
 
+@app.cli.command("create-admin")
+def create_admin_command():
+    """Create the first database administrator account locally."""
+    import getpass
+    if LOCAL_DATABASE.count_admins()["total"] != 0:
+        raise SystemExit("Initial setup refused: administrator accounts already exist.")
+    full_name = input("Full name: ").strip()
+    username = input("Username: ").strip()
+    password = getpass.getpass("Password: ")
+    confirmation = getpass.getpass("Confirm password: ")
+    if not full_name or not username:
+        raise SystemExit("Full name and username are required.")
+    if password != confirmation:
+        raise SystemExit("Password confirmation does not match.")
+    if len(password) < 12:
+        raise SystemExit("Password must be at least 12 characters.")
+    if len(username) < 3:
+        raise SystemExit("Username must be at least 3 characters.")
+    admin_id = LOCAL_DATABASE.create_admin(
+        full_name,
+        username,
+        generate_password_hash(password),
+        None,
+    )
+    LOCAL_DATABASE.change_admin_password(
+        admin_id,
+        LOCAL_DATABASE.get_admin_by_id(admin_id)["password_hash"],
+        require_change=False,
+    )
+    LOCAL_DATABASE.add_audit_log(
+        admin_id, "administrator.initial_setup", "administrator",
+        str(admin_id), "Initial administrator account created through local setup.",
+    )
+    print("Initial administrator account created successfully.")
+
+
+LOCAL_DEVELOPER_ADMINS = (
+    ("Rean Riddick Guinto", "rean.dev"),
+    ("Nico S. Nuñez", "nico.dev"),
+    ("Glexier R. Tumala", "glexier.dev"),
+    ("Elija Kian Rowvic C. Ventura", "elija.dev"),
+)
+
+
+def _setup_developer_admins():
+    import getpass
+
+    if os.environ.get("APP_ENV", "").casefold() in {"prod", "production"}:
+        raise click.ClickException("Developer accounts cannot be provisioned in production.")
+    if os.environ.get("FLASK_ENV", "").casefold() in {"prod", "production"}:
+        raise click.ClickException("Developer accounts cannot be provisioned in production.")
+    if LOCAL_DATABASE.count_admins()["total"] != 0:
+        raise click.ClickException(
+            "Developer setup refused: administrator accounts already exist."
+        )
+    click.echo("This will add four local administrator accounts.")
+    if not click.confirm("Continue with local-only setup?", default=False):
+        raise click.ClickException("Setup cancelled.")
+
+    accounts = []
+    for full_name, username in LOCAL_DEVELOPER_ADMINS:
+        click.echo(f"Temporary password for {username}:")
+        password = getpass.getpass("Password: ")
+        confirmation = getpass.getpass("Confirm password: ")
+        if len(password) < 12:
+            raise click.ClickException("Passwords must be at least 12 characters.")
+        if password != confirmation:
+            raise click.ClickException("Password confirmation does not match.")
+        accounts.append((full_name, username, generate_password_hash(password)))
+
+    try:
+        LOCAL_DATABASE.create_initial_admins(accounts)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Four local administrator accounts created; temporary passwords must be changed on first login.")
+
+
+@app.cli.command("setup-dev-admins")
+def setup_dev_admins_command():
+    """Securely set up the four developer administrator accounts in this local database."""
+    _setup_developer_admins()
+
+
+@app.cli.command("setup-local-developers")
+@click.option(
+    "--local-development",
+    is_flag=True,
+    required=True,
+    help="Explicitly confirm this is a local development setup.",
+)
+def setup_local_developers_command(local_development):
+    """Legacy alias for the local developer account setup command."""
+    if not local_development:
+        raise click.ClickException("This setup is restricted to local development.")
+    _setup_developer_admins()
+
+
+@app.route("/admin/change-password", methods=["GET", "POST"])
+@admin_required
+def change_password():
+    account = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    error = None
+    success = False
+    if request.method == "POST":
+        sent = request.form.get("_csrf", "")
+        if not session.get("csrf") or not secrets.compare_digest(sent, session["csrf"]):
+            return render_template("password_change.html",
+                                   error="Session expired. Please refresh and try again.",
+                                   success=False,
+                                   mandatory=bool(account["must_change_password"]),
+                                   admin_name=account["full_name"],
+                                   csrf_token=get_csrf_token()), 400
+        current_password = request.form.get("current_password", "")
+        new_password = request.form.get("new_password", "")
+        confirmation = request.form.get("confirmation", "")
+        if not check_password_hash(account["password_hash"], current_password):
+            error = "The current password is incorrect."
+        elif len(new_password) < 12:
+            error = "The new password must be at least 12 characters."
+        elif new_password != confirmation:
+            error = "Password confirmation does not match."
+        else:
+            LOCAL_DATABASE.change_admin_password(
+                account["admin_id"],
+                generate_password_hash(new_password),
+                require_change=False,
+            )
+            LOCAL_DATABASE.add_audit_log(
+                account["admin_id"], "administrator.password_changed",
+                "administrator", str(account["admin_id"]),
+                "Administrator changed a password.",
+            )
+            session.clear()
+            success = True
+            return render_template("password_change.html",
+                                   error=None, success=success,
+                                   mandatory=False,
+                                   admin_name=account["full_name"],
+                                   csrf_token=get_csrf_token())
+    return render_template("password_change.html",
+                           error=error, success=success,
+                           mandatory=bool(account["must_change_password"]),
+                           admin_name=account["full_name"],
+                           csrf_token=get_csrf_token())
+
+@app.post("/api/admin/change-password")
+@admin_required
+def api_change_password():
+    data = request.get_json(silent=True) or {}
+    account = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    current_password = str(data.get("current_password", ""))
+    new_password = str(data.get("new_password", ""))
+    confirmation = str(data.get("confirmation", ""))
+    if not check_password_hash(account["password_hash"], current_password):
+        return jsonify({"ok": False, "message": "The current password is incorrect."}), 400
+    if len(new_password) < 12:
+        return jsonify({"ok": False, "message": "The new password must be at least 12 characters."}), 400
+    if new_password != confirmation:
+        return jsonify({"ok": False, "message": "Password confirmation does not match."}), 400
+    LOCAL_DATABASE.change_admin_password(
+        account["admin_id"], generate_password_hash(new_password), require_change=False
+    )
+    LOCAL_DATABASE.add_audit_log(
+        account["admin_id"], "administrator.password_changed",
+        "administrator", str(account["admin_id"]),
+        "Administrator changed a password.",
+    )
+    session.clear()
+    return jsonify({"ok": True, "message": "Password changed. Please log in again."})
+
+
 @app.post("/admin/logout")
 def logout():
+    admin_id = session.get("admin_id")
+    if admin_id:
+        LOCAL_DATABASE.add_audit_log(
+            admin_id, "administrator.logout", "administrator",
+            str(admin_id), "Administrator logged out.",
+        )
     session.clear()
     return redirect(url_for("login"))
 
 
-
-# ---------------------------------------------------------------------------
-# ADMIN DASHBOARD + API (all require login)
-# ---------------------------------------------------------------------------
 @app.route("/admin")
 @admin_required
 def admin_dashboard():
+    account = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
     return render_template("admin.html",
-                           admin_name=session.get("admin_name", "admin"),
+                           admin_name=account["full_name"],
                            csrf_token=get_csrf_token())
+
+
+def audit_current_admin(action, entity_type, entity_id="", description=""):
+    admin_id = session.get("admin_id")
+    if admin_id:
+        LOCAL_DATABASE.add_audit_log(
+            admin_id, action, entity_type, str(entity_id), description
+        )
+
+@app.get("/api/admin/accounts")
+@admin_required
+def admin_accounts():
+    return jsonify({
+        "ok": True,
+        "accounts": LOCAL_DATABASE.list_admins(),
+        "summary": LOCAL_DATABASE.count_admins(),
+    })
+
+
+@app.post("/api/admin/accounts")
+@admin_required
+def create_administrator_account():
+    data = request.get_json(silent=True) or {}
+    actor = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    full_name = str(data.get("full_name", "")).strip()
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    confirmation = str(data.get("confirmation", ""))
+    current_password = str(data.get("current_password", ""))
+    if not check_password_hash(actor["password_hash"], current_password):
+        return jsonify({"ok": False, "message": "The current password is incorrect."}), 400
+    if len(full_name) < 2 or len(full_name) > 100:
+        return jsonify({"ok": False, "message": "Enter a valid full name."}), 400
+    normalized = LOCAL_DATABASE.normalize_username(username)
+    if len(normalized) < 3 or len(normalized) > 60:
+        return jsonify({"ok": False, "message": "Username must be 3 to 60 characters."}), 400
+    if len(password) < 12:
+        return jsonify({"ok": False, "message": "Temporary passwords must be at least 12 characters."}), 400
+    if password != confirmation:
+        return jsonify({"ok": False, "message": "Temporary password confirmation does not match."}), 400
+    if LOCAL_DATABASE.get_admin_by_username(normalized):
+        return jsonify({"ok": False, "message": "That username is already in use."}), 409
+    try:
+        admin_id = LOCAL_DATABASE.create_admin(
+            full_name, normalized, generate_password_hash(password),
+            actor["admin_id"],
+        )
+        LOCAL_DATABASE.add_audit_log(
+            actor["admin_id"], "administrator.account_created",
+            "administrator", str(admin_id),
+            f"Created administrator account '{normalized}'.",
+        )
+    except sqlite3.IntegrityError:
+        return jsonify({"ok": False, "message": "That username is already in use."}), 409
+    return jsonify({
+        "ok": True,
+        "message": "Administrator account created.",
+        "account": {
+            "admin_id": admin_id,
+            "full_name": full_name,
+            "username": normalized,
+            "is_active": 1,
+            "must_change_password": 1,
+        },
+    })
+
+
+@app.put("/api/admin/accounts/<int:admin_id>")
+@admin_required
+def update_administrator_account(admin_id):
+    data = request.get_json(silent=True) or {}
+    actor = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    full_name = str(data.get("full_name", "")).strip()
+    username = str(data.get("username", "")).strip()
+    current_password = str(data.get("current_password", ""))
+    if not check_password_hash(actor["password_hash"], current_password):
+        return jsonify({"ok": False, "message": "The current password is incorrect."}), 400
+    account = LOCAL_DATABASE.get_admin_by_id(admin_id)
+    if not account:
+        return jsonify({"ok": False, "message": "Administrator account not found."}), 404
+    normalized = LOCAL_DATABASE.normalize_username(username)
+    if len(full_name) < 2 or len(full_name) > 100:
+        return jsonify({"ok": False, "message": "Enter a valid full name."}), 400
+    if len(normalized) < 3 or len(normalized) > 60:
+        return jsonify({"ok": False, "message": "Username must be 3 to 60 characters."}), 400
+    existing = LOCAL_DATABASE.get_admin_by_username(normalized)
+    if existing and existing["admin_id"] != admin_id:
+        return jsonify({"ok": False, "message": "That username is already in use."}), 409
+    try:
+        LOCAL_DATABASE.update_admin(admin_id, full_name, normalized)
+        LOCAL_DATABASE.add_audit_log(
+            actor["admin_id"], "administrator.account_updated",
+            "administrator", str(admin_id),
+            f"Updated administrator account '{normalized}'.",
+        )
+    except sqlite3.IntegrityError:
+        return jsonify({"ok": False, "message": "That username is already in use."}), 409
+    return jsonify({"ok": True, "message": "Administrator account updated."})
+
+
+@app.post("/api/admin/accounts/<int:admin_id>/reset-password")
+@admin_required
+def reset_administrator_password(admin_id):
+    data = request.get_json(silent=True) or {}
+    actor = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    account = LOCAL_DATABASE.get_admin_by_id(admin_id)
+    current_password = str(data.get("current_password", ""))
+    password = str(data.get("password", ""))
+    confirmation = str(data.get("confirmation", ""))
+    if not account:
+        return jsonify({"ok": False, "message": "Administrator account not found."}), 404
+    if not check_password_hash(actor["password_hash"], current_password):
+        return jsonify({"ok": False, "message": "The current password is incorrect."}), 400
+    if len(password) < 12:
+        return jsonify({"ok": False, "message": "Temporary passwords must be at least 12 characters."}), 400
+    if password != confirmation:
+        return jsonify({"ok": False, "message": "Temporary password confirmation does not match."}), 400
+    LOCAL_DATABASE.reset_admin_password(admin_id, generate_password_hash(password))
+    LOCAL_DATABASE.add_audit_log(
+        actor["admin_id"], "administrator.password_reset",
+        "administrator", str(admin_id),
+        f"Reset password for administrator '{account['username']}'.",
+    )
+    return jsonify({"ok": True, "message": "Password reset. The administrator must change it on next login."})
+
+
+@app.post("/api/admin/accounts/<int:admin_id>/status")
+@admin_required
+def set_administrator_status(admin_id):
+    data = request.get_json(silent=True) or {}
+    actor = LOCAL_DATABASE.get_admin_by_id(session["admin_id"])
+    account = LOCAL_DATABASE.get_admin_by_id(admin_id)
+    current_password = str(data.get("current_password", ""))
+    is_active = bool(data.get("is_active"))
+    if not account:
+        return jsonify({"ok": False, "message": "Administrator account not found."}), 404
+    if not check_password_hash(actor["password_hash"], current_password):
+        return jsonify({"ok": False, "message": "The current password is incorrect."}), 400
+    try:
+        LOCAL_DATABASE.set_admin_active_safely(
+            admin_id, is_active, actor["admin_id"]
+        )
+    except ValueError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
+    except LookupError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 404
+    action = "administrator.account_activated" if is_active else "administrator.account_deactivated"
+    LOCAL_DATABASE.add_audit_log(
+        actor["admin_id"], action, "administrator", str(admin_id),
+        f"{'Activated' if is_active else 'Deactivated'} administrator '{account['username']}'.",
+    )
+    return jsonify({"ok": True, "message": "Administrator account status updated."})
+
+
+@app.get("/api/admin/logs")
+@admin_required
+def admin_audit_logs():
+    search = str(request.args.get("q", "")).strip()
+    date_from = str(request.args.get("from", "")).strip()
+    date_to = str(request.args.get("to", "")).strip()
+    if date_from:
+        date_from = f"{date_from}T00:00:00+00:00"
+    if date_to:
+        try:
+            parsed_to = datetime.strptime(date_to, "%Y-%m-%d")
+            date_to = (parsed_to + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00+00:00")
+        except ValueError:
+            date_to = ""
+    admin_id = request.args.get("admin_id", type=int)
+    page = max(1, request.args.get("page", 1, type=int))
+    limit = 25
+    rows, total = LOCAL_DATABASE.list_audit_logs(
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        admin_id=admin_id,
+        limit=limit,
+        offset=(page - 1) * limit,
+    )
+    return jsonify({
+        "ok": True,
+        "logs": rows,
+        "total": total,
+        "page": page,
+        "pages": max(1, (total + limit - 1) // limit),
+        "accounts": LOCAL_DATABASE.list_admins(),
+    })
 
 
 @app.get("/api/admin/summary")
@@ -1245,6 +1655,7 @@ def add_announcement():
             "status": "Published", "media": media}
     announcements.insert(0, item)
     save_data()
+    audit_current_admin("announcement.created", "announcement", item["id"], "Published announcement.")
     start_event_background_check(item["id"], "announcements")
     return jsonify({"ok": True, "announcement": public_item(item, for_admin=True)})
 
@@ -1289,6 +1700,7 @@ def add_event():
     events.append(item)
     events.sort(key=lambda e: e.get("_sort", "9999-99-99"))
     save_data()
+    audit_current_admin("event.created", "event", item["id"], "Created event.")
     start_event_background_check(item["id"], "events")
     return jsonify({"ok": True, "event": public_item(item, for_admin=True)})
 
@@ -1356,6 +1768,7 @@ def edit_event_content(kind, item_id):
         events.sort(key=lambda event: event.get("_sort", "9999-99-99"))
 
     save_data()
+    audit_current_admin("content.edited", kind, item_id, f"Edited {kind} record.")
     start_event_background_check(item_id, kind)
     return jsonify({"ok": True, "item": public_item(item, for_admin=True)})
 
@@ -1380,6 +1793,7 @@ def add_guide():
             "date": today_label(), "status": "Published", "media": media}
     guides.insert(0, item)
     save_data()
+    audit_current_admin("guide.updated", "guide", item["id"], "Created or updated Guide AI entry.")
     return jsonify({"ok": True, "guide": public_item(item)})
 
 
@@ -1431,6 +1845,7 @@ def archive_item(kind, item_id):
     item["status"] = "Archived"          # hidden from residents; no expiry date exists
     item["archived_on"] = today_label()
     save_data()
+    audit_current_admin("content.archived", kind, item_id, f"Archived {kind} record.")
     return jsonify({"ok": True, "message": "Moved to the archive. Residents can no longer see it."})
 
 
@@ -1443,6 +1858,7 @@ def restore_item(kind, item_id):
     item["status"] = "Published"
     item.pop("archived_on", None)
     save_data()
+    audit_current_admin("content.restored", kind, item_id, f"Restored {kind} record.")
     if kind in EVENT_CONTENT_TABLES:
         start_event_background_check(item_id, kind)
     return jsonify({"ok": True, "message": "Restored. Residents can see it again."})
@@ -1473,6 +1889,7 @@ def delete_item(kind, item_id):
     COLLECTIONS[kind].remove(item)
     delete_media_files(item.get("media", []))
     save_data()
+    audit_current_admin("content.deleted", kind, item_id, f"Permanently deleted {kind} record.")
     message = "Announcement deleted permanently." if kind == "announcements" else "Deleted permanently."
     return jsonify({"ok": True, "message": message})
 
@@ -1491,6 +1908,7 @@ def mark_suggestion_read(suggestion_id):
         if s["id"] == suggestion_id:
             s["status"] = "Read"
             save_data()
+            audit_current_admin("suggestion.managed", "suggestion", suggestion_id, "Marked suggestion as read.")
             return jsonify({"ok": True})
     return jsonify({"ok": False, "message": "Suggestion not found."}), 404
 
@@ -1503,6 +1921,7 @@ def delete_suggestion(suggestion_id):
     if len(suggestions) == before:
         return jsonify({"ok": False, "message": "Suggestion not found."}), 404
     save_data()
+    audit_current_admin("suggestion.deleted", "suggestion", suggestion_id, "Deleted suggestion.")
     return jsonify({"ok": True, "message": "Suggestion deleted."})
 
 
@@ -1520,6 +1939,7 @@ def resolve_report(report_id):
         if r["id"] == report_id:
             r["status"] = "Resolved"
             save_data()
+            audit_current_admin("report.resolved", "problem_report", report_id, "Marked problem report as resolved.")
             return jsonify({"ok": True})
     return jsonify({"ok": False, "message": "Report not found."}), 404
 
@@ -1532,6 +1952,7 @@ def delete_report(report_id):
     if len(reports) == before:
         return jsonify({"ok": False, "message": "Report not found."}), 404
     save_data()
+    audit_current_admin("report.deleted", "problem_report", report_id, "Deleted problem report.")
     return jsonify({"ok": True, "message": "Report deleted."})
 
 
