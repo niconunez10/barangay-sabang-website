@@ -166,6 +166,50 @@ $("#viewerClose").addEventListener("click", closeViewer);
 $("#viewerPrev").addEventListener("click", () => stepViewer(-1));
 $("#viewerNext").addEventListener("click", () => stepViewer(1));
 viewer.addEventListener("click", event => { if (event.target.id === "viewerStage") closeViewer(); });
+
+const articleModal = $("#articleModal");
+let articleModalOpener = null;
+
+function openAnnouncementArticle(item, opener) {
+  articleModalOpener = opener;
+  $("#articleModalCategory").textContent = item.category || "Community";
+  $("#articleModalDate").textContent = item.date || "";
+  $("#articleModalTitle").textContent = item.title || "Announcement";
+  $("#articleModalDescription").textContent = item.description || "No additional details are listed.";
+  articleModal.classList.remove("hidden");
+  document.documentElement.classList.add("no-scroll");
+  $("#articleModalClose").focus();
+}
+
+function closeAnnouncementArticle() {
+  if (articleModal.classList.contains("hidden")) return;
+  articleModal.classList.add("hidden");
+  document.documentElement.classList.remove("no-scroll");
+  if (articleModalOpener?.focus) articleModalOpener.focus();
+  articleModalOpener = null;
+}
+
+$("#articleModalClose").addEventListener("click", closeAnnouncementArticle);
+articleModal.addEventListener("click", event => {
+  if (event.target === articleModal) closeAnnouncementArticle();
+});
+
+document.addEventListener("click", event => {
+  const card = event.target.closest(".announcement-card");
+  if (!card || event.target.closest("button, a, .media-slider, .file-list")) return;
+  const item = mediaStore[card.dataset.key];
+  if (item) openAnnouncementArticle(item, card);
+});
+
+document.addEventListener("keydown", event => {
+  const card = event.target.closest(".announcement-card");
+  if (!card || !["Enter", " "].includes(event.key)) return;
+  if (event.target.closest("button, a")) return;
+  event.preventDefault();
+  const item = mediaStore[card.dataset.key];
+  if (item) openAnnouncementArticle(item, card);
+});
+
 viewer.addEventListener("touchstart", event => { viewerState.touchX = event.touches[0].clientX; }, { passive: true });
 viewer.addEventListener("touchend", event => {
   if (viewerState.touchX === null) return;
@@ -205,7 +249,7 @@ async function loadAnnouncements() {
     if (!items.length) return;
     items.forEach(item => { mediaStore[`announcement-${item.id}`] = item; });
     grid.innerHTML = items.map(item => `
-      <article class="announcement-card reveal ${item.media?.length ? "has-media" : ""}" data-key="announcement-${item.id}">
+      <article class="announcement-card reveal ${item.media?.length ? "has-media" : ""}" data-key="announcement-${item.id}" role="button" tabindex="0" aria-label="Expand announcement: ${escapeHTML(item.title)}">
         ${mediaHTML(`announcement-${item.id}`, item)}
         <div class="card-topline"><span class="category-pill">${escapeHTML(item.category)}</span><span class="card-date">${escapeHTML(item.date)}</span></div>
         <h3>${escapeHTML(item.title)}</h3>
@@ -583,6 +627,7 @@ $$("[data-question]").forEach(button => button.addEventListener("click", () => s
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
+    if (!articleModal.classList.contains("hidden")) closeAnnouncementArticle();
     if (!viewer.classList.contains("hidden")) closeViewer();
     if (!chatModal.classList.contains("hidden")) closeChat();
   }

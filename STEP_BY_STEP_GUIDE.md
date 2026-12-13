@@ -2,6 +2,22 @@
 
 This guide walks through every change you asked for: what it does, which file it lives in, how to test it, and how to adjust it. The finished code is already in this project, so you can follow along and test each step.
 
+The website uses one local Flask application. Its AI chatbot uses `intents.json`, `synonyms.json`, TF-IDF, cosine similarity, Naive Bayes, and fixed templates; it does not require Facebook Messenger, OpenAI, Supabase, or any other external generative AI service.
+
+## Administrator account setup
+
+Create the first account with:
+
+```powershell
+flask --app app create-admin
+```
+
+The command prompts for a full name, username, password, and password confirmation. It does not print or save the password in plain text.
+
+Use **Account Management** in the dashboard to add, edit, deactivate, reactivate, or reset administrators. All administrators have the same permissions. Use **Activity Logs** to review administrator-attributed actions.
+
+For the specifically named local development accounts, use `flask --app app setup-dev-admins`. It is a one-time, explicitly confirmed local setup, prompts privately for temporary passwords, and refuses to run when admin accounts already exist or the application environment is marked production. Every temporary password must be replaced before public deployment.
+
 ---
 
 ## Part 0 – Read this first
@@ -24,7 +40,7 @@ pip install -r requirements-local.txt
 py app.py
 ```
 
-3. Open http://127.0.0.1:5000 (website) and http://127.0.0.1:5000/admin/login (admin / admin).
+3. Open http://127.0.0.1:5000 (website). Create the first administrator locally with `flask --app app create-admin`, then open http://127.0.0.1:5000/admin/login.
 
 ### Files that changed
 

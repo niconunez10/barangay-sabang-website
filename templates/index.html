@@ -253,6 +253,21 @@
     <button class="viewer-nav prev" type="button" id="viewerPrev" aria-label="Previous">‹</button>
     <button class="viewer-nav next" type="button" id="viewerNext" aria-label="Next">›</button>
   </div>
+  <div class="article-modal hidden" id="articleModal" role="dialog" aria-modal="true" aria-labelledby="articleModalTitle">
+    <div class="article-modal-panel">
+      <div class="article-modal-header">
+        <div class="article-modal-meta">
+          <span class="category-pill" id="articleModalCategory"></span>
+          <span class="card-date" id="articleModalDate"></span>
+        </div>
+        <button class="article-modal-close" type="button" id="articleModalClose" aria-label="Close announcement">×</button>
+      </div>
+      <div class="article-modal-scroll">
+        <h2 id="articleModalTitle"></h2>
+        <p id="articleModalDescription"></p>
+      </div>
+    </div>
+  </div>
   <div class="toast" id="toast" role="status"></div>
   <script src="{{ url_for('static', filename='js/main.js') }}"></script>
 </body>

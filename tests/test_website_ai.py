@@ -9,7 +9,7 @@ from chatbot import LocalChatbot
 from database import LocalDatabase
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class WebsiteAiTests(unittest.TestCase):

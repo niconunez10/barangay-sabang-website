@@ -2,13 +2,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from werkzeug.security import generate_password_hash
 
 import app as site
 from ai_engine import LocalAIEngine
 from database import LocalDatabase
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class LocalEventIndexTests(unittest.TestCase):
@@ -20,6 +21,21 @@ class LocalEventIndexTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             database = LocalDatabase(Path(temp_dir) / "barangay.db")
+            admin_id = database.create_admin(
+                "Test Administrator", "test.admin",
+                generate_password_hash("TestPassword12!"), None,
+            )
+            database.change_admin_password(
+                admin_id,
+                database.get_admin_by_id(admin_id)["password_hash"],
+                require_change=False,
+            )
+            account = database.get_admin_by_id(admin_id)
+            with client.session_transaction() as session:
+                session["is_admin"] = True
+                session["admin_id"] = admin_id
+                session["session_version"] = account["session_version"]
+                session["csrf"] = "local-test-token"
             engine = LocalAIEngine(PROJECT_ROOT)
             with patch.object(site, "LOCAL_DATABASE", database), \
                     patch.object(site, "LOCAL_AI_ENGINE", engine), \

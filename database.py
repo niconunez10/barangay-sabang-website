@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from werkzeug.security import generate_password_hash
 
 
 SAMPLE_RECORDS = (
@@ -50,6 +51,34 @@ class LocalDatabase:
     def initialize(self):
         with closing(self.connect()) as connection:
             connection.executescript("""
+                CREATE TABLE IF NOT EXISTS admin_users (
+                    admin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_name TEXT NOT NULL,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                        CHECK (is_active IN (0, 1)),
+                    must_change_password INTEGER NOT NULL DEFAULT 0
+                        CHECK (must_change_password IN (0, 1)),
+                    created_by INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_login TEXT,
+                    session_version INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY (created_by) REFERENCES admin_users(admin_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_username_normalized
+                    ON admin_users(username COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    admin_id INTEGER,
+                    action TEXT NOT NULL,
+                    entity_type TEXT NOT NULL DEFAULT '',
+                    entity_id TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (admin_id) REFERENCES admin_users(admin_id)
+                );
                 CREATE TABLE IF NOT EXISTS content_records (
                     record_type TEXT NOT NULL CHECK(
                         record_type IN ('announcement', 'event', 'guide')
@@ -302,3 +331,230 @@ class LocalDatabase:
         if not row:
             return None
         return self.get_active_record(row["record_type"], row["record_id"])
+
+    @staticmethod
+    def normalize_username(username):
+        return str(username or "").strip().casefold()
+
+    @staticmethod
+    def utc_now():
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def list_admins(self):
+        with closing(self.connect()) as connection:
+            rows = connection.execute(
+                """SELECT admin_id, full_name, username, is_active,
+                          must_change_password, created_at, last_login
+                   FROM admin_users ORDER BY full_name COLLATE NOCASE, username"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_admin_by_id(self, admin_id):
+        with closing(self.connect()) as connection:
+            row = connection.execute(
+                """SELECT admin_id, full_name, username, password_hash, is_active,
+                          must_change_password, created_by, created_at,
+                          updated_at, last_login, session_version
+                   FROM admin_users WHERE admin_id = ?""",
+                (admin_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_admin_by_username(self, username):
+        with closing(self.connect()) as connection:
+            row = connection.execute(
+                """SELECT admin_id, full_name, username, password_hash, is_active,
+                          must_change_password, created_by, created_at,
+                          updated_at, last_login, session_version
+                   FROM admin_users WHERE username = ?""",
+                (self.normalize_username(username),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def count_admins(self):
+        with closing(self.connect()) as connection:
+            row = connection.execute(
+                """SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active,
+                          SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS inactive
+                   FROM admin_users"""
+            ).fetchone()
+        return dict(row)
+
+    def create_admin(self, full_name, username, password_hash, created_by):
+        normalized = self.normalize_username(username)
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                cursor = connection.execute(
+                    """INSERT INTO admin_users
+                       (full_name, username, password_hash, is_active,
+                        must_change_password, created_by, created_at,
+                        updated_at, last_login, session_version)
+                       VALUES (?, ?, ?, 1, 1, ?, ?, ?, NULL, 1)""",
+                    (str(full_name).strip(), normalized, password_hash,
+                     created_by, now, now),
+                )
+                admin_id = cursor.lastrowid
+        return admin_id
+
+    def create_initial_admins(self, accounts):
+        now = self.utc_now()
+        created_ids = []
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM admin_users"
+                ).fetchone()[0]
+                if total:
+                    raise ValueError(
+                        "Developer setup refused: administrator accounts already exist."
+                    )
+                for full_name, username, password_hash in accounts:
+                    cursor = connection.execute(
+                        """INSERT INTO admin_users
+                           (full_name, username, password_hash, is_active,
+                            must_change_password, created_by, created_at,
+                            updated_at, last_login, session_version)
+                           VALUES (?, ?, ?, 1, 1, NULL, ?, ?, NULL, 1)""",
+                        (str(full_name).strip(), self.normalize_username(username),
+                         password_hash, now, now),
+                    )
+                    admin_id = cursor.lastrowid
+                    created_ids.append(admin_id)
+                    connection.execute(
+                        """INSERT INTO audit_logs
+                           (admin_id, action, entity_type, entity_id, description, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (admin_id, "administrator.initial_setup", "administrator",
+                         str(admin_id), "Initial local developer administrator account created.",
+                         now),
+                    )
+        return created_ids
+
+    def update_admin(self, admin_id, full_name, username):
+        normalized = self.normalize_username(username)
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute(
+                    """UPDATE admin_users
+                       SET full_name = ?, username = ?, updated_at = ?
+                       WHERE admin_id = ?""",
+                    (str(full_name).strip(), normalized, now, admin_id),
+                )
+
+    def change_admin_password(self, admin_id, password_hash, require_change=False):
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute(
+                    """UPDATE admin_users
+                       SET password_hash = ?, must_change_password = ?,
+                           session_version = session_version + 1, updated_at = ?
+                       WHERE admin_id = ?""",
+                    (password_hash, 1 if require_change else 0, now, admin_id),
+                )
+
+    def reset_admin_password(self, admin_id, password_hash):
+        self.change_admin_password(admin_id, password_hash, require_change=True)
+
+    def set_admin_active(self, admin_id, is_active):
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute(
+                    """UPDATE admin_users
+                       SET is_active = ?, session_version = session_version + 1,
+                           updated_at = ?
+                       WHERE admin_id = ?""",
+                    (1 if is_active else 0, now, admin_id),
+                )
+
+    def set_admin_active_safely(self, admin_id, is_active, actor_id):
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                target = connection.execute(
+                    "SELECT is_active FROM admin_users WHERE admin_id = ?",
+                    (admin_id,),
+                ).fetchone()
+                if not target:
+                    raise LookupError("Administrator account not found.")
+                if not is_active:
+                    if admin_id == actor_id:
+                        raise ValueError("You cannot deactivate your own account.")
+                    active_count = connection.execute(
+                        "SELECT COUNT(*) FROM admin_users WHERE is_active = 1"
+                    ).fetchone()[0]
+                    if target["is_active"] == 1 and active_count <= 1:
+                        raise ValueError("At least one administrator account must remain active.")
+                    if target["is_active"] == 0:
+                        raise ValueError("The administrator account is already inactive.")
+                connection.execute(
+                    """UPDATE admin_users
+                       SET is_active = ?, session_version = session_version + 1,
+                           updated_at = ?
+                       WHERE admin_id = ?""",
+                    (1 if is_active else 0, now, admin_id),
+                )
+
+    def record_admin_login(self, admin_id):
+        now = self.utc_now()
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE admin_users SET last_login = ?, updated_at = ? WHERE admin_id = ?",
+                    (now, now, admin_id),
+                )
+
+    def add_audit_log(self, admin_id, action, entity_type="", entity_id="", description=""):
+        with closing(self.connect()) as connection:
+            with connection:
+                connection.execute(
+                    """INSERT INTO audit_logs
+                       (admin_id, action, entity_type, entity_id, description, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (admin_id, action, str(entity_type), str(entity_id),
+                     str(description), self.utc_now()),
+                )
+
+    def list_audit_logs(self, search="", date_from="", date_to="", admin_id=None,
+                        limit=50, offset=0):
+        clauses = []
+        values = []
+        if search:
+            clauses.append(
+                "(a.action LIKE ? OR a.entity_type LIKE ? OR a.entity_id LIKE ? "
+                "OR a.description LIKE ?)"
+            )
+            term = f"%{search}%"
+            values.extend([term, term, term, term])
+        if date_from:
+            clauses.append("a.created_at >= ?")
+            values.append(date_from)
+        if date_to:
+            clauses.append("a.created_at < ?")
+            values.append(date_to)
+        if admin_id:
+            clauses.append("a.admin_id = ?")
+            values.append(admin_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = """SELECT a.log_id, a.admin_id, a.action, a.entity_type,
+                        a.entity_id, a.description, a.created_at,
+                        u.full_name AS admin_name, u.username AS admin_username
+                 FROM audit_logs a
+                 LEFT JOIN admin_users u ON u.admin_id = a.admin_id
+                 """ + where + """
+                 ORDER BY a.created_at DESC, a.log_id DESC
+                 LIMIT ? OFFSET ?"""
+        values.extend([limit, offset])
+        with closing(self.connect()) as connection:
+            rows = connection.execute(sql, values).fetchall()
+            count_row = connection.execute(
+                "SELECT COUNT(*) AS total FROM audit_logs a " + where,
+                values[:-2],
+            ).fetchone()
+        return [dict(row) for row in rows], count_row["total"]
